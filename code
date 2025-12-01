@@ -1,0 +1,223 @@
+import time
+import os
+import sys
+from datetime import datetime, timedelta
+from selenium import webdriver
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.common.exceptions import (
+    TimeoutException,
+    ElementClickInterceptedException,
+    ElementNotInteractableException,
+    StaleElementReferenceException
+)
+
+# --- Real-time print logger ---
+log_file = open("realtime_log833.txt", "a", buffering=1, encoding="utf-8")
+class Logger:
+    def write(self, message):
+        sys.__stdout__.write(message)
+        log_file.write(message)
+    def flush(self):
+        log_file.flush()
+sys.stdout = Logger()
+
+csv_path = "e833.csv"
+
+# Globals
+phone_index = 0
+appointment_index = 0
+
+
+# ------------------- Utility functions -------------------
+def get_emails():
+    """Return 3 emails from CSV and remove them immediately after reading."""
+    if not os.path.exists(csv_path):
+        print("⚠️ CSV file not found!")
+        return None
+
+    with open(csv_path, "r") as f:
+        emails = f.read().splitlines()
+
+    if len(emails) < 3:
+        return None
+
+    selected = emails[:3]
+    remaining = emails[3:]
+
+    with open(csv_path, "w") as f:
+        for email in remaining:
+            f.write(email + "\n")
+
+    return ",".join(selected)
+
+
+def safe_click(driver, element):
+    try:
+        element.click()
+    except (ElementClickInterceptedException, ElementNotInteractableException):
+        driver.execute_script("arguments[0].scrollIntoView({block:'center'});", element)
+        time.sleep(0.3)
+        driver.execute_script("arguments[0].click();", element)
+
+
+def safe_send_keys(driver, element, text):
+    try:
+        element.clear()
+        element.send_keys(text)
+    except ElementNotInteractableException:
+        driver.execute_script("arguments[0].value = arguments[1];", element, text)
+
+
+def expand_client_name_panel(driver):
+    for attempt in range(3):
+        try:
+            toggle = WebDriverWait(driver, 5).until(
+                EC.presence_of_element_located((By.ID, "schedule-name-toggle"))
+            )
+            driver.execute_script("arguments[0].scrollIntoView({block:'center'});", toggle)
+            time.sleep(0.3)
+            try:
+                toggle.click()
+            except (ElementClickInterceptedException, ElementNotInteractableException):
+                driver.execute_script("arguments[0].click();", toggle)
+
+            print("✅ Clicked 'Client Name' toggle.")
+            return
+        except (TimeoutException, StaleElementReferenceException):
+            time.sleep(1)
+
+    print("⚠️ Could not find 'Client Name' toggle — skipping.")
+
+
+# ------------------- NEW: Load appointments for +2 days -------------------
+def load_target_date(driver):
+    target_date = (datetime.now() + timedelta(days=0)).strftime("%Y-%m-%d")
+    url = f"https://secure.acuityscheduling.com/appointments.php?view=day&day={target_date}&scale=1"
+    driver.get(url)
+    print(f"🔄 Loaded appointments page for {target_date}")
+    return target_date
+
+
+# ------------------- Launch browser -------------------
+def launch_driver():
+    driver = webdriver.Chrome()
+    driver.maximize_window()
+    driver.get("https://secure.acuityscheduling.com/login.php")
+    print("✅ Browser launched and Acuity login page opened.")
+    input("👉 Log in manually, then press Enter to continue...")
+
+    # Load target date instead of today's page
+    load_target_date(driver)
+    return driver
+
+
+# ------------------- Appointment scheduling -------------------
+def schedule_appointment(driver, emails_str):
+    global phone_index
+    global appointment_index
+
+    try:
+        appointments = WebDriverWait(driver, 40).until(
+            EC.presence_of_all_elements_located((By.CSS_SELECTOR, "div.appointment-inner"))
+        )
+    except TimeoutException:
+        print("⚠️ No appointments found — skipping.")
+        return False
+
+    if len(appointments) == 0:
+        print("⚠️ No appointments available.")
+        return False
+
+    index = appointment_index % len(appointments)
+    safe_click(driver, appointments[index])
+    print(f"✅ Clicked appointment #{index + 1} of {len(appointments)}")
+    appointment_index += 1
+
+    # Click Attendee
+    try:
+        attendee_btn = WebDriverWait(driver, 10).until(
+            EC.element_to_be_clickable((By.CSS_SELECTOR, "a[data-testid='add-attendee']"))
+        )
+        safe_click(driver, attendee_btn)
+        print("✅ Clicked 'Attendee'.")
+    except TimeoutException:
+        print("⚠️ 'Attendee' button not found.")
+        return False
+
+    expand_client_name_panel(driver)
+
+    # Fill form
+    first_name = "a."
+    last_name = "b"
+    phone_numbers = ["(888) 888-8888"]
+    phone_number = phone_numbers[phone_index % len(phone_numbers)]
+    phone_index += 1
+
+    print(f"👉 Filling with: {first_name} {last_name}, {phone_number}")
+
+    try:
+        first_input = WebDriverWait(driver, 10).until(
+            EC.visibility_of_element_located((By.ID, "firstName"))
+        )
+        safe_send_keys(first_input, first_input, first_name)
+
+        last_input = driver.find_element(By.ID, "lastName")
+        safe_send_keys(driver, last_input, last_name)
+
+        phone_input = driver.find_element(By.ID, "phone")
+        safe_send_keys(driver, phone_input, phone_number)
+
+        email_input = driver.find_element(By.ID, "email")
+        safe_send_keys(driver, email_input, emails_str)
+        print("✅ Entered name, phone, and 3 emails.")
+    except Exception as e:
+        print(f"⚠️ Error filling form: {e}")
+        return False
+
+    try:
+        schedule_btn = WebDriverWait(driver, 10).until(
+            EC.element_to_be_clickable((By.ID, "submit-appointment"))
+        )
+        safe_click(driver, schedule_btn)
+        print("✅ Appointment submitted.")
+        return True
+    except TimeoutException:
+        print("⚠️ 'Schedule Appointment' button not found.")
+        return False
+
+
+# ------------------- Main loop -------------------
+def main():
+    driver = launch_driver()
+
+    while True:
+        emails_str = get_emails()
+        if not emails_str:
+            print("🚨 No emails available — waiting...")
+            time.sleep(10)
+            continue
+
+        try:
+            success = schedule_appointment(driver, emails_str)
+            if success:
+                print(f"✅ Scheduled for: {emails_str}")
+            else:
+                print(f"⚠️ Failed for: {emails_str}")
+
+        except (
+            ElementClickInterceptedException,
+            ElementNotInteractableException,
+            StaleElementReferenceException
+        ) as e:
+            print(f"❌ Element issue: {e}")
+
+        except Exception as e:
+            print(f"❌ Unexpected error: {e}")
+
+        time.sleep(2)
+
+
+if __name__ == "__main__":
+    main()
